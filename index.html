@@ -201,6 +201,21 @@ function toJpeg(img, max, q) {
   return new Promise((r, j) => c.toBlob(b => b ? r(b) : j(new Error('Bild-Umwandlung fehlgeschlagen')), 'image/jpeg', q));
 }
 const blobToDataURL = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
+let lastGeo = 0;
+async function placeName(lat, lon) {
+  if (lat == null || lon == null) return '';
+  const wait = lastGeo + 1100 - Date.now(); if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  lastGeo = Date.now();
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&accept-language=de&lat=${lat}&lon=${lon}`);
+    if (!r.ok) return '';
+    const d = await r.json(), a = d.address || {};
+    const local = a.city || a.town || a.village || a.municipality || a.hamlet || a.suburb || a.county || '';
+    const poi = d.name && d.name !== local ? d.name : '';
+    const parts = [poi, local, a.state && a.state !== local ? a.state : '', a.country].filter(Boolean);
+    return [...new Set(parts)].join(', ');
+  } catch (e) { return ''; }
+}
 const urlCache = {};
 async function photoUrl(path) {
   if (urlCache[path]) return urlCache[path];
@@ -515,7 +530,7 @@ function reveal() {
       if (it.year != null && a.year != null) yp = Math.max(0, 100 - 20 * Math.abs(a.year - it.year));
       res[u] = { km: km == null ? null : Math.round(km), year: a.year, lat: a.lat, lon: a.lon, lp, yp, pts: lp + yp };
     }
-    Object.assign(extra, { path: it.path, lat: it.lat, lon: it.lon, year: it.year, caption: it.caption });
+    Object.assign(extra, { path: it.path, lat: it.lat, lon: it.lon, year: it.year, caption: it.caption, place: it.place || '' });
   }
   if (cur.type === 'wein') {
     const sorted = it.groups.slice().sort((a, b) => b.mentions - a.mentions);
@@ -736,23 +751,26 @@ async function addPhoto(file) {
   const path = `${H.roomId}/${rid(12)}.jpg`;
   const { error } = await sb.storage.from('fotos').upload(path, big, { contentType: 'image/jpeg' });
   if (error) throw new Error('Upload fehlgeschlagen: ' + error.message);
-  H.photos.push({ path, lat, lon, year, caption: '', thumb });
+  const place = await placeName(lat, lon);
+  H.photos.push({ path, lat, lon, year, caption: '', place, thumb });
 }
 function photoRow(p, i) {
   const year = h('input', { type: 'number', value: p.year != null ? p.year : '', placeholder: 'Jahr', style: 'width:90px', onchange: e => { const y = parseInt(e.target.value, 10); p.year = y > 1900 ? y : null; hsave(); } });
   const cap = h('input', { value: p.caption, placeholder: 'Bildunterschrift für die Auflösung (optional)', onchange: e => { p.caption = e.target.value; hsave(); } });
+  const plc = h('input', { value: p.place || '', placeholder: p.lat != null ? 'Ortsname wird ermittelt …' : 'Ortsname (optional)', onchange: e => { p.place = e.target.value; hsave(); } });
   return h('div', { class: 'prow' }, h('img', { class: 'thumb', src: p.thumb, alt: '' }),
     h('div', { class: 'grow' },
       h('div', { class: 'row', style: 'align-items:center' }, year,
         h('button', { class: p.lat != null ? '' : 'primary', onclick: () => pickLocation(p) }, p.lat != null ? '📍 Ort ✓' : '📍 Ort setzen'),
         btn('🗑', async () => { await sb.storage.from('fotos').remove([p.path]); H.photos.splice(i, 1); hsave(); hostRender(); }, 'danger')),
+      h('div', { style: 'margin-top:6px' }, plc),
       h('div', { style: 'margin-top:6px' }, cap)));
 }
 function pickLocation(p) {
   const mapEl = h('div', { class: 'map' });
   let pos = p.lat != null ? [p.lat, p.lon] : null, mk = null;
   const m = modal(h('h3', null, 'Ort auf der Karte antippen'), mapEl,
-    h('div', { class: 'row' }, btn('Übernehmen', () => { if (!pos) return toast('Bitte auf die Karte tippen'); p.lat = pos[0]; p.lon = pos[1]; hsave(); m.remove(); hostRender(); }, 'primary'), btn('Abbrechen', () => m.remove())));
+    h('div', { class: 'row' }, btn('Übernehmen', async () => { if (!pos) return toast('Bitte auf die Karte tippen'); p.lat = pos[0]; p.lon = pos[1]; m.remove(); p.place = await placeName(p.lat, p.lon) || p.place || ''; hsave(); hostRender(); }, 'primary'), btn('Abbrechen', () => m.remove())));
   const map = newMap(mapEl);
   if (pos) { mk = L.circleMarker(pos, { radius: 10, color: '#fff', fillColor: '#b3262e', fillOpacity: 1 }).addTo(map); map.setView(pos, 9); }
   map.on('click', e => { pos = [e.latlng.lat, e.latlng.lng]; if (mk) mk.setLatLng(pos); else mk = L.circleMarker(pos, { radius: 10, color: '#fff', fillColor: '#b3262e', fillOpacity: 1 }).addTo(map); });
@@ -763,7 +781,7 @@ function startFoto() {
   const years = items.map(p => p.year).filter(y => y != null);
   const nowY = new Date().getFullYear();
   const yMin = Math.max(1950, (years.length ? Math.min(...years) : nowY - 20) - 8);
-  startRound('foto', shuffle(items).map(p => ({ path: p.path, lat: p.lat, lon: p.lon, year: p.year, caption: p.caption })), 'Foto-Rätsel', { yMin, yMax: nowY });
+  startRound('foto', shuffle(items).map(p => ({ path: p.path, lat: p.lat, lon: p.lon, year: p.year, caption: p.caption, place: p.place || '' })), 'Foto-Rätsel', { yMin, yMax: nowY });
 }
 
 /* Wein-Vorbereitung */
@@ -901,9 +919,13 @@ function hostFotoR() {
   const mapEl = h('div', { class: 'map' });
   mount(hostHeader().el, progress(),
     h('div', { class: 'row', style: 'align-items:center' }, h('div', { style: 'width:38%' }, img),
-      h('div', { class: 'grow' }, h('div', { class: 'big-num' }, it.year != null ? it.year : '?'), it.caption ? h('h2', null, it.caption) : null)),
+      h('div', { class: 'grow' }, h('div', { class: 'big-num' }, it.year != null ? it.year : '?'), it.place ? h('h1', null, '📍 ' + it.place) : null, it.caption ? h('h2', { class: 'mut' }, it.caption) : null)),
     it.lat != null ? mapEl : null,
     h('div', { class: 'card' }, pointsList(cur.res, r => [r.km != null ? fmt(r.km) + ' km' : null, r.year != null ? 'Jahr ' + r.year : null].filter(Boolean).join(' · '))), rControls());
+  if (it.lat != null && !it.place && !it.placeTried) {
+    it.placeTried = true;
+    placeName(it.lat, it.lon).then(n => { if (!n || H.cur !== cur || cur.phase !== 'reveal') return; it.place = n; H.lastPub.place = n; publish(); hostRender(); });
+  }
   if (it.lat != null) {
     const map = newMap(mapEl);
     const pts = [[it.lat, it.lon]];
@@ -1153,7 +1175,7 @@ function pFotoR(hd) {
   const img = h('img', { class: 'photo', alt: '', style: 'max-height:35vh' });
   photoUrl(s.path).then(u => img.src = u).catch(() => {});
   mount(hd, pProg(s), img,
-    h('div', { class: 'card center', style: 'min-height:0' }, h('div', { class: 'big-num' }, s.year != null ? s.year : ''), s.caption ? h('h2', null, s.caption) : null),
+    h('div', { class: 'card center', style: 'min-height:0' }, h('div', { class: 'big-num' }, s.year != null ? s.year : ''), s.place ? h('h2', null, '📍 ' + s.place) : null, s.caption ? h('p', { class: 'mut' }, s.caption) : null),
     h('div', { class: 'banner ok' }, [r.km != null ? `${fmt(r.km)} km daneben (+${r.lp})` : null, r.year != null && s.year != null ? `Jahr ${r.year} (+${r.yp})` : null].filter(Boolean).join(' · ') || 'Kein Tipp', r.pts ? ` = +${r.pts}` : ''));
 }
 /* Wein – Spieler */
