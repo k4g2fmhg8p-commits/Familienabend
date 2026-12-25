@@ -518,7 +518,9 @@ function reveal() {
     for (const u of uids) { const a = HP.ans[u]; if (a && a.vote) votes[a.vote] = (votes[a.vote] || 0) + 1; }
     const max = Math.max(0, ...Object.values(votes));
     const top = Object.keys(votes).filter(u => votes[u] === max && max > 0);
-    for (const u of uids) { const a = HP.ans[u]; res[u] = { vote: a ? a.vote : null, pts: a && top.includes(a.vote) ? 50 : 0 }; }
+    for (const u of uids) { const a = HP.ans[u]; res[u] = { vote: a ? a.vote : null, maj: !!(a && top.includes(a.vote)), pts: 0 }; }
+    cur.crowns = cur.crowns || {};
+    for (const u of top) cur.crowns[u] = (cur.crowns[u] || 0) + 1;
     Object.assign(extra, { q: it.q, votes, top, names: Object.fromEntries(Object.keys(votes).map(u => [u, H.names[u] || '?'])) });
   }
   if (cur.type === 'foto') {
@@ -564,13 +566,15 @@ function nextItem() {
   else endRound();
 }
 function roundList() {
+  if (H.cur.type === 'wwae') return Object.entries(H.cur.crowns || {}).map(([u, p]) => ({ u, n: H.names[u] || '?', p })).sort((a, b) => b.p - a.p);
   return Object.entries(H.cur.pts).map(([u, p]) => ({ u, n: H.names[u] || '?', p })).sort((a, b) => b.p - a.p);
 }
+function roundLabel() { return H.cur.type === 'wwae' ? '👑 Am häufigsten gewählt (zählt nicht zur Wertung)' : 'Diese Runde'; }
 function endRound() {
   const cur = H.cur;
   if (cur.phase === 'q') { /* abgebrochen */ }
   cur.phase = 'end';
-  publish({ phase: 'end', title: cur.title, round: roundList() });
+  publish({ phase: 'end', title: cur.title, round: roundList(), roundLabel: roundLabel() });
   hostRender();
 }
 function backToMenu() {
@@ -685,7 +689,7 @@ function cardWwae() {
     if (!cnt) { if (!ownQ.length) return toast('Bitte eigene Fragen eintragen oder Anzahl > 0'); H.prep.wwae = { items: shuffle(ownQ) }; hsave(); return hostRender(); }
     busy(b, async () => { const items = await genWwae(theme.value.trim(), cnt); H.prep.wwae = { items: shuffle(items.concat(ownQ)) }; hsave(); hostRender(); });
   }, 'primary');
-  return h('div', { class: 'card' }, h('h2', null, '🙋 Wer würde am ehesten …?'), h('p', { class: 'mut small' }, 'Alle stimmen ab. Wer mit der Mehrheit stimmt, bekommt 50 Punkte.'),
+  return h('div', { class: 'card' }, h('h2', null, '🙋 Wer würde am ehesten …?'), h('p', { class: 'mut small' }, 'Alle stimmen ab – nur zum Spaß, zählt nicht zur Gesamtwertung.'),
     h('div', { class: 'row' }, h('div', { class: 'grow' }, field('Thema', theme)), h('div', { style: 'width:90px' }, field('Von Claude', n))), field('Eigene Fragen', own), b);
 }
 function cardScores() {
@@ -962,7 +966,7 @@ function hostWeinR() {
 }
 /* Rundenende / Wertung / Siegerehrung */
 function viewHostEnd() {
-  mount(hostHeader().el, h('h1', null, '🏁 ' + H.cur.title), h('div', { class: 'card' }, h('h3', null, 'Diese Runde'), rankTable(roundList())),
+  mount(hostHeader().el, h('h1', null, '🏁 ' + H.cur.title), h('div', { class: 'card' }, h('h3', null, roundLabel()), rankTable(roundList())),
     h('div', { class: 'card' }, h('h3', null, 'Gesamtwertung'), rankTable(scoreList())), btn('Zurück zum Menü', backToMenu, 'primary big'));
 }
 function viewHostScores() {
@@ -1055,7 +1059,7 @@ function playerRender() {
   const s = P.state;
   const hd = playerHeader();
   if (s.phase === 'lobby') return mount(hd, h('div', { class: 'center' }, h('h1', null, 'Hallo ' + P.name + ' 👋'), h('p', { class: 'mut' }, s.msg || 'Gleich geht’s los – schau auf das iPad.'), s.msg ? h('div', { class: 'spinner' }) : null));
-  if (s.phase === 'end') return mount(hd, h('h1', null, '🏁 ' + s.title), h('div', { class: 'card' }, h('h3', null, 'Diese Runde'), rankTable(s.round || [], P.uid)), h('div', { class: 'card' }, h('h3', null, 'Gesamt'), rankTable(s.scores || [], P.uid)));
+  if (s.phase === 'end') return mount(hd, h('h1', null, '🏁 ' + s.title), h('div', { class: 'card' }, h('h3', null, s.roundLabel || 'Diese Runde'), rankTable(s.round || [], P.uid)), h('div', { class: 'card' }, h('h3', null, 'Gesamt'), rankTable(s.scores || [], P.uid)));
   if (s.phase === 'scores') return mount(hd, h('h1', null, '🏆 Gesamtwertung'), h('div', { class: 'card' }, rankTable(s.scores || [], P.uid)));
   if (s.phase === 'final') return mount(hd, h('h1', { style: 'text-align:center' }, '🎉 Siegerehrung'), podium(s.scores || []), h('div', { class: 'card' }, rankTable(s.scores || [], P.uid)));
   const fn = { quiz: [pQuizQ, pQuizR], schaetz: [pSchaetzQ, pSchaetzR], wwae: [pWwaeQ, pWwaeR], foto: [pFotoQ, pFotoR], wein: [pWeinQ, pWeinR] }[s.type];
@@ -1142,7 +1146,7 @@ function pWwaeR(hd) {
   const s = P.state, r = myRes();
   mount(hd, pProg(s), h('div', { class: 'question' }, s.q),
     h('div', { class: 'card center', style: 'min-height:0' }, h('div', { class: 'big-num' }, '👑 ' + ((s.top || []).map(u => s.names[u]).join(' & ') || '–'))),
-    h('div', { class: 'banner' + (r.pts ? ' ok' : '') }, r.pts ? `Mit der Mehrheit gestimmt: +${r.pts}` : 'Diesmal nicht mit der Mehrheit'));
+    h('div', { class: 'banner' + (r.maj ? ' ok' : '') }, r.maj ? 'Du hast mit der Mehrheit gestimmt 👍' : (r.vote ? 'Diesmal nicht mit der Mehrheit' : 'Nicht abgestimmt')));
 }
 /* Foto – Spieler */
 function pFotoQ(hd) {
