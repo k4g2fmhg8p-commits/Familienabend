@@ -361,7 +361,7 @@ Antworte ausschließlich mit JSON in genau diesem Format:
    HOST (iPad)
    ====================================================================== */
 let H = null;                       // dauerhafter Host-Zustand (lokal gespeichert)
-const HP = { players: [], ans: {}, fast: null, live: null, polling: false };
+const HP = { players: [], ans: {}, bans: {}, fast: null, live: null, polling: false };
 let pubChain = Promise.resolve();
 
 function hsave() { LS.set('fa_host', H); }
@@ -420,6 +420,10 @@ async function hostPoll() {
       let ch = false;
       for (const p of pl) if (H.names[p.user_id] !== p.name) { H.names[p.user_id] = p.name; ch = true; }
       if (ch) hsave();
+    }
+    if (H.bandit && H.screen === 'bandit' && H.bandit.stage === 'spin') {
+      const { data: bz } = await sb.from('answers').select('user_id,payload').eq('room_id', H.roomId).eq('step', banditStep());
+      if (bz) { HP.bans = {}; for (const r of bz) HP.bans[r.user_id] = r.payload; }
     }
     if (H.cur) {
       const { data: a } = await sb.from('answers').select('user_id,step,payload').eq('room_id', H.roomId).like('step', H.cur.id + ':%');
@@ -618,7 +622,7 @@ function hostRender() {
   if (!cur) {
     if (H.screen === 'scores') return viewHostScores();
     if (H.screen === 'final') return viewHostFinal();
-    if (H.screen === 'bandit') return viewHostBandit();
+    if (H.screen === 'bandit' && H.bandit) return viewHostBandit();
     return viewHostMenu();
   }
   if (cur.phase === 'end') return viewHostEnd();
@@ -730,58 +734,62 @@ function cardWwae() {
   return h('div', { class: 'card' }, h('h2', null, '🙋 Wer würde am ehesten …?'), h('p', { class: 'mut small' }, 'Alle stimmen ab – nur zum Spaß, zählt nicht zur Gesamtwertung.'),
     h('div', { class: 'row' }, h('div', { class: 'grow' }, field('Thema', theme)), h('div', { style: 'width:90px' }, field('Von Claude', n))), field('Eigene Fragen', own), b);
 }
-function cardBandit() {
-  return h('div', { class: 'card' }, h('h2', null, '🎰 Getränke-Bandit'), h('p', { class: 'mut small' }, 'Zwischenspiel ohne Punkte: Wer holt was für wen?'),
-    btn('Bandit öffnen', () => { if (!HP.players.length) return toast('Noch keine Spieler da'); H.screen = 'bandit'; publish({ phase: 'bandit', spinning: false }); hostRender(); }, 'gold'));
+const SLOT = [['🍒', 1], ['🍋', 2], ['🍇', 3], ['🔔', 4], ['⭐', 5], ['🍷', 6], ['7️⃣', 7]];
+function slotScore(idx) {
+  const sum = idx.reduce((a, i) => a + SLOT[i][1], 0);
+  const same = idx[0] === idx[1] && idx[1] === idx[2] ? 3 : (idx[0] === idx[1] || idx[1] === idx[2] || idx[0] === idx[2]) ? 2 : 1;
+  return { pts: sum * (same === 3 ? 10 : same === 2 ? 3 : 1), bonus: same === 3 ? 'Drilling! ×10' : same === 2 ? 'Paar ×3' : '' };
 }
-function banditText(r) {
-  if (r.forU === r.whoU) return [r.who, `holt sich selbst: ${r.what} 😄`];
-  if (r.forU === 'all') return [r.who, `holt ${r.what} für alle! 🍻`];
-  return [r.who, `holt ${r.what} für ${r.forN}`];
+const slotStr = idx => idx.map(i => SLOT[i][0]).join(' ');
+function banditStep() { return 'b' + H.bandit.id + ':' + H.bandit.att; }
+function cardBandit() {
+  return h('div', { class: 'card' }, h('h2', null, '🎰 Wer holt die nächste Runde?'), h('p', { class: 'mut small' }, 'Zwischenspiel ohne Wertung: Jeder zieht am Handy am Hebel – die meisten Punkte holen die Getränke.'),
+    btn('Bandit starten', () => {
+      if (!HP.players.length) return toast('Noch keine Spieler da');
+      H.bandit = { id: rid(5), att: 0, eligible: HP.players.map(p => p.user_id), stage: 'spin', note: '', winner: null, shown: null, autoAt: null };
+      HP.bans = {}; H.screen = 'bandit'; publishBandit(); hostRender();
+    }, 'gold'));
+}
+function publishBandit() {
+  const b = H.bandit;
+  publish({ phase: 'bandit', stage: b.stage, step: banditStep(), eligible: b.eligible, note: b.note,
+    winner: b.winner ? { u: b.winner, n: H.names[b.winner] || '?' } : null,
+    results: b.shown ? Object.entries(b.shown).map(([u, r]) => ({ u, n: H.names[u] || '?', pts: r.pts, s: slotStr(r.idx) })).sort((x, y) => y.pts - x.pts) : null });
+}
+function banditEval() {
+  const b = H.bandit;
+  const list = b.eligible.filter(u => HP.bans[u]).map(u => ({ u, p: HP.bans[u].pts }));
+  if (!list.length) return toast('Noch hat niemand gedreht');
+  const max = Math.max(...list.map(x => x.p)), top = list.filter(x => x.p === max).map(x => x.u);
+  b.shown = Object.assign({}, HP.bans); b.autoAt = null;
+  if (top.length > 1) {
+    b.att++; b.eligible = top; HP.bans = {};
+    b.note = '😱 Gleichstand mit ' + max + ' Punkten! Stechen: ' + top.map(u => H.names[u] || '?').join(' gegen ');
+  } else { b.stage = 'result'; b.winner = top[0]; b.note = ''; }
+  publishBandit(); hostRender();
 }
 function viewHostBandit() {
-  if (!H.drinks) H.drinks = ['Wein', 'Bier', 'Wasser', 'Sekt', 'Schnaps', 'Kaffee', 'Saft'];
-  const ppl = () => HP.players.map(p => ({ u: p.user_id, n: p.name }));
-  const strips = [0, 1, 2].map(() => h('div'));
-  const reels = h('div', { class: 'reels' }, strips.map(st => h('div', { class: 'reel' }, st)));
-  const res = h('div', { class: 'bandit-res' }), res2 = h('div', { style: 'text-align:center;font-size:1.5em;font-weight:700' });
-  const it = t => h('div', { class: 'it' }, t);
-  const cols = () => [ppl().map(p => p.n), H.drinks, ppl().map(p => p.n).concat('die ganze Runde')];
-  strips.forEach((st, i) => { const c = cols()[i]; st.replaceChildren(...[0, 1, 2].map(() => it(c[Math.floor(Math.random() * c.length)] || '?'))); });
-  if (H.lastBandit) { const [a, b] = banditText(H.lastBandit); res.textContent = a; res2.textContent = b; }
-  const drinks = h('input', { value: H.drinks.join(', '), onchange: e => { const d = e.target.value.split(',').map(x => x.trim()).filter(Boolean); if (d.length) { H.drinks = d; hsave(); } } });
-  const lever = btn('🎰 Hebel ziehen!', () => {
-    const P2 = ppl(); if (!P2.length) return toast('Keine Spieler da');
-    lever.disabled = true; res.textContent = ''; res2.textContent = '';
-    const pick = a => a[Math.floor(Math.random() * a.length)];
-    const who = pick(P2), what = pick(H.drinks);
-    const forOpts = P2.map(p => ({ u: p.u, n: p.n })).concat({ u: 'all', n: 'die ganze Runde' });
-    const fw = pick(forOpts);
-    const finals = [who.n, what, fw.n], c = cols();
-    publish({ phase: 'bandit', spinning: true });
-    const N = 30; let maxT = 0;
-    strips.forEach((st, i) => {
-      const items = []; for (let k = 0; k < N; k++) items.push(it(c[i][Math.floor(Math.random() * c[i].length)]));
-      items.push(it(finals[i]), it(pick(c[i])));
-      st.replaceChildren(...items);
-      st.style.transition = 'none'; st.style.transform = 'translateY(0)';
-      void st.offsetHeight;
-      const t = 2.2 + i * 0.8; maxT = Math.max(maxT, t);
-      st.style.transition = `transform ${t}s cubic-bezier(.12,.8,.22,1)`;
-      st.style.transform = `translateY(-${(N - 1) * 90}px)`;
-    });
-    setTimeout(() => {
-      H.lastBandit = { whoU: who.u, who: who.n, what, forU: fw.u, forN: fw.n };
-      const [a, b] = banditText(H.lastBandit); res.textContent = a; res2.textContent = b;
-      publish({ phase: 'bandit', spinning: false, result: H.lastBandit });
-      lever.disabled = false;
-    }, maxT * 1000 + 250);
-  }, 'gold big');
-  mount(hostHeader().el, h('h1', { style: 'text-align:center' }, '🎰 Getränke-Bandit'),
-    h('div', { class: 'reel-head' }, h('div', null, 'WER'), h('div', null, 'HOLT WAS'), h('div', null, 'FÜR WEN')),
-    reels, res, res2, h('div', { style: 'max-width:520px;margin:16px auto' }, lever),
-    h('div', { class: 'card' }, field('Getränke (mit Komma getrennt)', drinks)),
-    btn('Zurück zum Menü', () => { H.lastBandit = null; backToMenu(); }));
+  const b = H.bandit;
+  if (b.stage === 'result') {
+    const r = b.shown || {};
+    return mount(hostHeader().el, h('div', { class: 'center', style: 'min-height:40vh' }, h('div', { style: 'font-size:4em' }, '🎰'),
+      h('div', { class: 'big-num' }, H.names[b.winner] || '?'), h('h1', null, 'holt die nächste Runde! 🍻')),
+      h('div', { class: 'card' }, h('table', { class: 'rank' }, Object.entries(r).sort((x, y) => y[1].pts - x[1].pts).map(([u, x]) => h('tr', null, h('td', null, H.names[u] || '?'), h('td', { style: 'font-size:1.5em' }, slotStr(x.idx)), h('td', { class: 'p' }, x.pts))))),
+      h('div', { class: 'row' }, btn('Nochmal drehen', () => { H.bandit = null; cardBandit().querySelector('button').click(); }, 'gold'), btn('Zurück zum Menü', () => { H.bandit = null; backToMenu(); })));
+  }
+  const list = h('div');
+  const upd = () => {
+    list.replaceChildren(h('table', { class: 'rank' }, b.eligible.map(u => { const x = HP.bans[u];
+      return h('tr', null, h('td', null, H.names[u] || '?'), h('td', { style: 'font-size:1.6em' }, x ? slotStr(x.idx) : '⏳'), h('td', { class: 'p' }, x ? x.pts : '')); })));
+    if (b.eligible.every(u => HP.bans[u]) && !b.autoAt) b.autoAt = Date.now() + 1800;
+  };
+  upd(); HP.live = upd;
+  HP.fast = () => { if (b.autoAt && Date.now() > b.autoAt) banditEval(); };
+  mount(hostHeader().el, h('h1', { style: 'text-align:center' }, '🎰 Wer holt die nächste Runde?'),
+    b.note ? h('div', { class: 'banner', style: 'font-size:1.3em;text-align:center' }, b.note) : h('p', { class: 'mut', style: 'text-align:center' }, 'Alle ziehen jetzt auf dem Handy am Hebel – die meisten Punkte müssen los.'),
+    h('div', { class: 'card' }, list),
+    h('p', { class: 'mut small', style: 'text-align:center' }, 'Punkte: 🍒1 🍋2 🍇3 🔔4 ⭐5 🍷6 7️⃣7 · Paar ×3 · Drilling ×10'),
+    h('div', { class: 'row' }, btn('Jetzt auswerten', banditEval, 'primary'), btn('Abbrechen', () => { H.bandit = null; backToMenu(); }, 'danger')));
 }
 function cardScores() {
   return h('div', { class: 'card' }, h('h2', null, '🏆 Wertung'), h('p', { class: 'mut small' }, `${H.rounds.length} Runde(n) gespielt`),
@@ -1121,7 +1129,7 @@ function applyState(s) {
   P.state = s;
   if (s.news && s.news.id !== P.newsId) { if (P.newsId !== null || !first) toast(s.news.text, 5000); P.newsId = s.news.id; }
   const me = P.uid;
-  const key = [s.phase, s.type, s.step, JSON.stringify((s.fifty || {})[me] || null), (s.turbo || {})[me] || 1, s.msg || '', ['lobby', 'end', 'scores', 'final', 'reveal', 'bandit'].includes(s.phase) ? s.v : ''].join('|');
+  const key = [s.phase, s.type, s.step, JSON.stringify((s.fifty || {})[me] || null), (s.turbo || {})[me] || 1, s.msg || '', s.stage || '', ['lobby', 'end', 'scores', 'final', 'reveal'].includes(s.phase) ? s.v : ''].join('|');
   if (key === P.key) { updHeader(); return; }
   P.key = key;
   playerRender();
@@ -1151,13 +1159,7 @@ function playerRender() {
   const hd = playerHeader();
   if (s.phase === 'lobby') return mount(hd, h('div', { class: 'center' }, h('h1', null, 'Hallo ' + P.name + ' 👋'), h('p', { class: 'mut' }, s.msg || 'Gleich geht’s los – schau auf das iPad.'), s.msg ? h('div', { class: 'spinner' }) : null));
   if (s.phase === 'end') return mount(hd, h('h1', null, '🏁 ' + s.title), h('div', { class: 'card' }, h('h3', null, s.roundLabel || 'Diese Runde'), rankTable(s.round || [], P.uid)), h('div', { class: 'card' }, h('h3', null, 'Gesamt'), rankTable(s.scores || [], P.uid)));
-  if (s.phase === 'bandit') {
-    if (s.spinning) return mount(hd, h('div', { class: 'center' }, h('h1', null, '🎰'), h('h2', null, 'Der Bandit dreht …'), h('div', { class: 'spinner' })));
-    if (!s.result) return mount(hd, h('div', { class: 'center' }, h('h1', null, '🎰 Getränke-Bandit'), h('p', { class: 'mut' }, 'Gleich wird gedreht – wer muss das nächste Getränk holen?')));
-    const [a, b] = banditText(s.result), me = s.result.whoU === P.uid;
-    return mount(hd, h('div', { class: 'center' }, h('h1', null, '🎰'), h('div', { class: 'big-num' }, a), h('h2', null, b),
-      me ? h('div', { class: 'banner' }, '🏃 Du bist dran!') : (s.result.forU === P.uid || s.result.forU === 'all') ? h('div', { class: 'banner ok' }, '🥂 Du wirst bedient!') : null));
-  }
+  if (s.phase === 'bandit') return pBandit(hd);
   if (s.phase === 'scores') return mount(hd, h('h1', null, '🏆 Gesamtwertung'), h('div', { class: 'card' }, rankTable(s.scores || [], P.uid)));
   if (s.phase === 'final') return mount(hd, h('h1', { style: 'text-align:center' }, '🎉 Siegerehrung'), podium(s.scores || []), h('div', { class: 'card' }, rankTable(s.scores || [], P.uid)));
   const fn = { quiz: [pQuizQ, pQuizR], schaetz: [pSchaetzQ, pSchaetzR], wwae: [pWwaeQ, pWwaeR], foto: [pFotoQ, pFotoR], wein: [pWeinQ, pWeinR] }[s.type];
@@ -1168,6 +1170,48 @@ const pProg = s => h('div', { class: 'mut' }, `${s.title} · ${s.n} / ${s.of}`);
 const done = txt => h('div', { class: 'banner ok' }, '✓ ' + (txt || 'Antwort gespeichert – warte auf die Auflösung'));
 function myRes() { const r = (P.state.res || {})[P.uid]; return r || { pts: 0 }; }
 
+function pBandit(hd) {
+  const s = P.state;
+  if (s.stage === 'result' && s.winner) {
+    const me = s.winner.u === P.uid;
+    return mount(hd, h('div', { class: 'center' }, h('div', { style: 'font-size:3.5em' }, '🎰'), h('div', { class: 'big-num' }, s.winner.n), h('h2', null, 'holt die nächste Runde! 🍻'),
+      me ? h('div', { class: 'banner' }, '🏃 Du bist dran!') : h('div', { class: 'banner ok' }, '🥂 Glück gehabt – du wirst bedient')),
+      s.results ? h('div', { class: 'card' }, h('table', { class: 'rank' }, s.results.map(r => h('tr', { class: r.u === P.uid ? 'me' : '' }, h('td', null, r.n), h('td', { style: 'font-size:1.4em' }, r.s), h('td', { class: 'p' }, r.pts))))) : null);
+  }
+  const mine = P.mine[s.step];
+  const head = h('h2', { style: 'text-align:center' }, '🎰 Wer holt die nächste Runde?');
+  const note = s.note ? h('div', { class: 'banner' }, s.note) : null;
+  if (!(s.eligible || []).includes(P.uid)) return mount(hd, head, note, h('p', { class: 'mut', style: 'text-align:center' }, 'Du bist raus – zurücklehnen und zuschauen 😎'));
+  const it = t => h('div', { class: 'it', style: 'font-size:2.6em' }, t);
+  const strips = [0, 1, 2].map(() => h('div'));
+  const reels = h('div', { class: 'reels' }, strips.map(st => h('div', { class: 'reel' }, st)));
+  const out = h('div', { class: 'bandit-res' });
+  const show = idx => { strips.forEach((st, i) => { st.style.transition = 'none'; st.style.transform = 'translateY(-90px)'; st.replaceChildren(it('·'), it(SLOT[idx[i]][0]), it('·')); }); };
+  if (mine) {
+    show(mine.idx); const sc = slotScore(mine.idx);
+    out.textContent = mine.pts + ' Punkte';
+    return mount(hd, head, note, reels, out, sc.bonus ? h('p', { style: 'text-align:center;font-weight:700' }, sc.bonus) : null, done('Gedreht – warte auf die anderen'));
+  }
+  strips.forEach(st => st.replaceChildren(it('🍒'), it('🎰'), it('7️⃣')));
+  const lever = btn('🎰 Hebel ziehen!', async () => {
+    lever.disabled = true;
+    const idx = [0, 1, 2].map(() => Math.floor(Math.random() * SLOT.length)), sc = slotScore(idx);
+    const N = 25; let maxT = 0;
+    strips.forEach((st, i) => {
+      const items = []; for (let k = 0; k < N; k++) items.push(it(SLOT[Math.floor(Math.random() * SLOT.length)][0]));
+      items.push(it(SLOT[idx[i]][0]), it(SLOT[Math.floor(Math.random() * SLOT.length)][0]));
+      st.replaceChildren(...items); st.style.transition = 'none'; st.style.transform = 'translateY(0)'; void st.offsetHeight;
+      const t = 1.8 + i * 0.7; maxT = Math.max(maxT, t);
+      st.style.transition = `transform ${t}s cubic-bezier(.12,.8,.22,1)`; st.style.transform = `translateY(-${(N - 1) * 90}px)`;
+    });
+    setTimeout(async () => {
+      out.textContent = sc.pts + ' Punkte' + (sc.bonus ? ' – ' + sc.bonus : '');
+      if (!(await sendAnswer({ idx, pts: sc.pts }))) { lever.disabled = false; return; }
+      lever.replaceWith(done('Gedreht – warte auf die anderen'));
+    }, maxT * 1000 + 200);
+  }, 'gold big');
+  mount(hd, head, note, reels, out, lever);
+}
 /* Quiz – Spieler */
 function jokUsed(qid) { return LS.get('fa_jok_' + qid, []); }
 function useJok(qid, k) { const u = jokUsed(qid); u.push(k); LS.set('fa_jok_' + qid, u); }
