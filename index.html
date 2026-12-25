@@ -284,6 +284,22 @@ Antworte ausschließlich mit JSON in genau diesem Format:
   if (!qs.length) throw new Error('Keine gültigen Schätzfragen – bitte nochmal versuchen.');
   return qs.slice(0, n).map(x => ({ q: x.q, answer: Number(x.answer), unit: String(x.unit || ''), fact: String(x.fact || '') }));
 }
+async function genPreise(from, to, n) {
+  const prompt = `Erstelle ${n} Schätzfragen auf Deutsch zum Thema „Was hat das damals gekostet?“ für einen Familienabend, bei dem auch die Großeltern-Generation (um 65 Jahre) mitspielt.
+Zeitraum: ${from} bis ${to}, Westdeutschland (BRD), Preise in D-Mark bzw. Pfennig.
+- Alltagsdinge, die man von damals kennt: z. B. Brötchen, Liter Benzin, Kugel Eis, Kinokarte, Briefporto, Tageszeitung, Schallplatte, Flasche Bier, VW Käfer, Farbfernseher, Kilo Kaffee.
+- Jede Frage nennt das konkrete Jahr, z. B. „Was kostete 1975 ein Brötchen?“
+- Kleine Beträge in Pfennig (unit "Pfennig"), größere in DM (unit "DM").
+- Nur gut belegte, typische Durchschnittspreise (z. B. nach Statistischem Bundesamt); keine Fragen, bei denen die Quellen stark auseinandergehen.
+- Jahre über den Zeitraum verteilen, keine Doppelungen.
+- Zu jeder Frage ein kurzer Fakt (1 Satz) zur Auflösung, gern mit Vergleich zum heutigen Preis in Euro.
+Antworte ausschließlich mit JSON in genau diesem Format:
+{"questions":[{"q":"Was kostete 1975 ein Brötchen?","answer":15,"unit":"Pfennig","fact":"Kurzer Fakt."}]}`;
+  const d = await claudeJSON(prompt, 4000);
+  const qs = (d.questions || []).filter(x => x && typeof x.q === 'string' && isFinite(Number(x.answer)));
+  if (!qs.length) throw new Error('Keine gültigen Fragen – bitte nochmal versuchen.');
+  return qs.slice(0, n).map(x => ({ q: x.q, answer: Number(x.answer), unit: String(x.unit || 'DM'), fact: String(x.fact || '') }));
+}
 async function genWwae(theme, n) {
   const prompt = `Erstelle ${n} „Wer würde am ehesten …?“-Fragen auf Deutsch für einen Familienabend${theme ? ` zum Thema „${theme}“` : ''}.
 Lustig und liebevoll frech, aber nie verletzend. Nichts zu Aussehen, Gewicht, Gesundheit, Geld, Sex oder Beziehungsproblemen. Familientauglich, auch für Kinder.
@@ -640,7 +656,7 @@ function viewHostMenu() {
     h('div', { class: 'card row', style: 'align-items:center;gap:22px' },
       h('div', { class: 'qr' }, h('img', { src: qr.createDataURL(8, 2), alt: 'QR-Code' })),
       h('div', { class: 'grow' }, h('div', { class: 'mut' }, 'Mitspielen: QR-Code scannen oder Code eingeben'), h('div', { class: 'code' }, H.code), h('div', { class: 'mut small' }, joinUrl), h('h3', { style: 'margin-top:14px' }, 'Dabei'), plist)),
-    h('div', { class: 'grid' }, cardQuiz(), cardSchaetz(), cardWwae(), cardFoto(), cardWein(), cardScores(), cardSettings()));
+    h('div', { class: 'grid' }, cardQuiz(), cardSchaetz(), cardPreise(), cardWwae(), cardFoto(), cardWein(), cardScores(), cardSettings()));
 }
 async function busy(b, fn) {
   const old = b.textContent; b.disabled = true; b.textContent = 'Claude denkt nach …';
@@ -675,6 +691,21 @@ function cardSchaetz() {
   const b = btn('Fragen erzeugen', () => busy(b, async () => { const items = await genSchaetz(topic.value.trim(), Math.max(1, Math.min(15, +n.value || 5))); H.prep.schaetz = { title: topic.value.trim(), items }; hsave(); hostRender(); }), 'primary');
   return h('div', { class: 'card' }, h('h2', null, '🎯 Schätzfragen'), h('p', { class: 'mut small' }, 'Wer am nächsten dran ist, bekommt am meisten Punkte.'),
     h('div', { class: 'row' }, h('div', { class: 'grow' }, field('Thema', topic)), h('div', { style: 'width:90px' }, field('Fragen', n))), b);
+}
+function cardPreise() {
+  const p = H.prep.preise;
+  if (p) return h('div', { class: 'card' }, h('h2', null, '💰 Was hat das damals gekostet?'), h('p', null, `${p.items.length} Fragen bereit (${p.title})`),
+    h('div', { class: 'row' }, btn('Starten', () => { const x = H.prep.preise; delete H.prep.preise; startRound('schaetz', x.items, 'Damals-Preise ' + x.title); }, 'primary'), btn('Verwerfen', () => { delete H.prep.preise; hsave(); hostRender(); })));
+  const from = h('input', { type: 'number', value: 1960, min: 1948, max: 2001 });
+  const to = h('input', { type: 'number', value: 1990, min: 1948, max: 2001 });
+  const n = h('input', { type: 'number', value: 8, min: 1, max: 15 });
+  const b = btn('Fragen erzeugen', () => {
+    let a = Math.max(1948, Math.min(2001, +from.value || 1960)), z = Math.max(1948, Math.min(2001, +to.value || 1990));
+    if (a > z) [a, z] = [z, a];
+    busy(b, async () => { const items = await genPreise(a, z, Math.max(1, Math.min(15, +n.value || 8))); H.prep.preise = { title: `${a}–${z}`, items }; hsave(); hostRender(); });
+  }, 'primary');
+  return h('div', { class: 'card' }, h('h2', null, '💰 Was hat das damals gekostet?'), h('p', { class: 'mut small' }, 'Preise in D-Mark und Pfennig schätzen – wer am nächsten dran ist, gewinnt. Die Lösungen sind typische Durchschnittspreise.'),
+    h('div', { class: 'row' }, h('div', { class: 'grow' }, field('Von', from)), h('div', { class: 'grow' }, field('Bis', to)), h('div', { style: 'width:90px' }, field('Fragen', n))), b);
 }
 function cardWwae() {
   const p = H.prep.wwae;
