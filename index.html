@@ -231,16 +231,24 @@ async function photoUrl(path) {
 }
 
 /* ================= Claude ================= */
-async function claude(content, maxTokens = 8000) {
+async function claude(content, maxTokens = 8000, tools) {
   const key = LS.get('fa_apikey', '');
   if (!key) throw new Error('Bitte zuerst den Claude-API-Key unter „Einstellungen“ eintragen.');
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
-    body: JSON.stringify({ model: LS.get('fa_model', DEFAULT_MODEL) || DEFAULT_MODEL, max_tokens: maxTokens, messages: [{ role: 'user', content }] })
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error('Claude-API: ' + ((data.error && data.error.message) || res.status));
+  const messages = [{ role: 'user', content }];
+  let data = {};
+  for (let turn = 0; turn < 5; turn++) {
+    const body = { model: LS.get('fa_model', DEFAULT_MODEL) || DEFAULT_MODEL, max_tokens: maxTokens, messages };
+    if (tools) body.tools = tools;
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+      body: JSON.stringify(body)
+    });
+    data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error('Claude-API: ' + ((data.error && data.error.message) || res.status));
+    if (data.stop_reason !== 'pause_turn') break;
+    messages.push({ role: 'assistant', content: data.content });
+  }
   return (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
 }
 function parseJSON(t) {
@@ -249,10 +257,10 @@ function parseJSON(t) {
   if (a < 0 || b < a) throw new Error('Claude hat kein gültiges Ergebnis geliefert.');
   return JSON.parse(t.slice(a, b + 1));
 }
-async function claudeJSON(content, maxTokens) {
+async function claudeJSON(content, maxTokens, tools) {
   let last;
   for (let i = 0; i < 2; i++) {
-    try { return parseJSON(await claude(content, maxTokens)); }
+    try { return parseJSON(await claude(content, maxTokens, tools)); }
     catch (e) { last = e; if (/Claude-API|API-Key/.test(e.message)) throw e; }
   }
   throw last;
@@ -347,14 +355,42 @@ Antworte ausschließlich mit JSON in genau diesem Format:
     { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } },
     { type: 'text', text: prompt }
   ], 3000);
+  return normWine(d, name);
+}
+function normWine(d, name) {
   return {
     id: rid(8),
     name: String(d.name || name || 'Wein'),
     color: ['rot', 'weiss', 'rose'].includes(d.color) ? d.color : 'rot',
     sliders: (d.sliders || []).filter(s => s && s.left && s.right).map(s => ({ left: String(s.left), right: String(s.right), value: Math.max(0, Math.min(100, Math.round(Number(s.value) || 50))) })),
     groups: (d.groups || []).filter(g => g && AROMA_LABEL[g.key]).map(g => ({ key: g.key, label: String(g.label || AROMA_LABEL[g.key]), mentions: Math.max(0, Math.round(Number(g.mentions) || 0)), notes: (g.notes || []).map(String).slice(0, 12) })),
-    distractors: (d.distractors || []).map(String).slice(0, 8)
+    distractors: (d.distractors || []).map(String).slice(0, 8),
+    estimated: !!d.estimated, source: String(d.source || '')
   };
+}
+async function readWineLabel(file, name) {
+  const { img, url } = await loadImg(file);
+  const b64 = (await blobToDataURL(await toJpeg(img, 1568, 0.88))).split(',')[1];
+  URL.revokeObjectURL(url);
+  const prompt = `Auf dem Foto ist das Etikett einer Weinflasche.${name ? ` Laut Nutzer heißt der Wein „${name}“.` : ''}
+1. Erkenne den genauen Wein: Weingut, Name, Rebsorte, Jahrgang, Farbe.
+2. Suche im Web nach seiner Beschreibung. Bevorzuge Jacques' Wein-Depot (jacques.de). Findest du dort nichts, nimm das Datenblatt des Weinguts oder andere seriöse Händler. Achte auf Messwerte wie Restzucker (g/l), Säure (g/l) und Alkohol.
+3. Leite daraus ein Geschmacksprofil im Stil der Vivino-App ab, also so, wie Vivino-Nutzer den Wein typischerweise einstufen würden. Regler exakt mit diesen Beschriftungen und in dieser Reihenfolge, Werte 0 (ganz links) bis 100 (ganz rechts):
+   - Weich ↔ Säurehaltig
+   - Trocken ↔ Süß (Anhalt: unter 4 g/l Restzucker ≈ 5–15, halbtrocken ≈ 35–50, lieblich ≈ 60–80)
+   - Sanft ↔ Tanninhaltig (nur bei Rotwein; bei Weiß- und Roséwein weglassen)
+   - Leicht ↔ Üppig
+4. Aromen-Gruppen mit Gewicht 1–100 (wie häufig Verkoster sie nennen würden) und 2–5 Einzelnoten je Gruppe, kurze deutsche Begriffe. Schlüssel nur aus: ${AROMA.map(a => a[0] + ' = ' + a[1]).join(', ')}
+5. 6 plausible Ablenker-Einzelnoten, die NICHT zu diesem Wein gehören.
+6. "source": kurz, woher die Beschreibung stammt (z. B. "jacques.de" oder "Datenblatt Weingut").
+Antworte am Ende ausschließlich mit JSON in genau diesem Format:
+{"name":"Weingut Wein Jahrgang","color":"rot","sliders":[{"left":"Weich","right":"Säurehaltig","value":60}],"groups":[{"key":"rote_fruechte","label":"Rote Früchte","mentions":80,"notes":["Kirsche","Himbeere"]}],"distractors":["Pfirsich"],"source":"jacques.de"}`;
+  const d = await claudeJSON([
+    { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } },
+    { type: 'text', text: prompt }
+  ], 6000, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 5 }]);
+  d.estimated = true;
+  return normWine(d, name);
 }
 
 /* ======================================================================
@@ -575,7 +611,7 @@ function reveal() {
       np = Math.max(0, Math.min(20, np));
       res[u] = { sliders: a.sliders, groups: a.groups, notes: a.notes, sp: Math.round(sp), gp, np, pts: Math.round(sp) + gp + np };
     }
-    Object.assign(extra, { name: it.name, sliders: it.sliders, groups: sorted, trueNotes: [...trueNotes] });
+    Object.assign(extra, { name: it.name, sliders: it.sliders, groups: sorted, trueNotes: [...trueNotes], estimated: !!it.estimated, source: it.source || '' });
   }
   for (const [u, r] of Object.entries(res)) {
     cur.pts[u] = (cur.pts[u] || 0) + (r.pts || 0);
@@ -890,15 +926,35 @@ function startFoto() {
 /* Wein-Vorbereitung */
 function cardWein() {
   return h('div', { class: 'card' }, h('h2', null, '🍷 Wein-Tasting'),
-    h('p', { class: 'mut small' }, 'Pro Wein: Screenshot vom Vivino-Geschmacksprofil + abgetippte Aromen.'),
+    h('p', { class: 'mut small' }, 'Schnell per Etikett-Foto oder genau per Vivino-Screenshot.'),
     btn('Wein hinzufügen', wineDialog, 'primary'),
     H.wines.map((w, i) => h('div', { class: 'prow' },
-      h('div', { class: 'grow' }, h('b', null, w.name), h('div', { class: 'mut small' }, `${w.color} · ${w.sliders.length} Regler · ${w.groups.length} Aromen-Gruppen${w.played ? ' · gespielt' : ''}`)),
+      h('div', { class: 'grow' }, h('b', null, w.name), h('div', { class: 'mut small' }, `${w.estimated ? '⚡ geschätzt' : '🎯 Vivino'} · ${w.color} · ${w.sliders.length} Regler · ${w.groups.length} Aromen-Gruppen${w.played ? ' · gespielt' : ''}`)),
       btn('Bearbeiten', () => wineEditor(w, false)),
       btn('Verkosten', () => startWein(w), 'primary'),
       btn('🗑', () => { if (confirm('Wein löschen?')) { H.wines.splice(i, 1); hsave(); hostRender(); } }, 'danger'))));
 }
 function wineDialog() {
+  const m = modal(h('h2', null, 'Wein hinzufügen'), h('p', { class: 'mut' }, 'Wie willst du das Profil anlegen?'),
+    h('div', { style: 'display:grid;gap:10px' },
+      h('button', { class: 'gold big', onclick: () => { m.remove(); wineDialogLabel(); } }, '⚡ Schnellstart: Etikett fotografieren', h('div', { class: 'small', style: 'font-weight:500' }, 'Claude erkennt den Wein und schätzt das Profil aus der Beschreibung bei Jacques’')),
+      h('button', { class: 'primary big', onclick: () => { m.remove(); wineDialogVivino(); } }, '🎯 Genau: Vivino-Screenshot', h('div', { class: 'small', style: 'font-weight:500' }, 'Echte Vivino-Werte – genauer, etwas mehr Aufwand')),
+      btn('Abbrechen', () => m.remove())));
+}
+function wineDialogLabel() {
+  const file = h('input', { type: 'file', accept: 'image/*' });
+  const name = h('input', { placeholder: 'optional, hilft bei schwer lesbaren Etiketten' });
+  const b = btn('Wein erkennen & Profil erstellen', async () => {
+    if (!file.files[0]) return toast('Bitte ein Foto vom Etikett machen');
+    b.disabled = true; b.textContent = 'Claude sucht den Wein … (ca. 30 Sek.)';
+    try { const w = await readWineLabel(file.files[0], name.value.trim()); m.remove(); wineEditor(w, true); }
+    catch (e) { toast(e.message, 7000); b.disabled = false; b.textContent = 'Wein erkennen & Profil erstellen'; }
+  }, 'primary');
+  const m = modal(h('h2', null, '⚡ Schnellstart'), field('Foto vom Etikett', file), field('Weinname', name),
+    h('p', { class: 'mut small' }, 'Das Profil ist eine Schätzung von Claude. Für genaue Werte nimm den Vivino-Screenshot.'),
+    h('div', { class: 'row' }, b, btn('Abbrechen', () => m.remove())));
+}
+function wineDialogVivino() {
   const file = h('input', { type: 'file', accept: 'image/*' });
   const name = h('input', { placeholder: 'optional – wird sonst aus dem Screenshot gelesen' });
   const text = h('textarea', { placeholder: 'z. B.\nEiche, Vanille, Schokolade – 483 Erwähnungen – eichige Noten\nBrombeere, Pflaume, … – 403 – schwarze Früchte\n…' });
@@ -934,6 +990,7 @@ function wineEditor(w, isNew) {
   const dis = h('input', { value: w.distractors.join(', ') });
   const m = modal(h('h2', null, isNew ? 'Ausgelesen – bitte prüfen' : 'Wein bearbeiten'),
     field('Name', name), field('Farbe', color),
+    w.estimated ? h('div', { class: 'banner' }, '⚡ Geschätztes Profil' + (w.source ? ' – Quelle: ' + w.source : '') + '. Bitte kurz prüfen und bei Bedarf anpassen.') : null,
     h('h3', null, 'Geschmacksprofil (wie Vivino)'), w.sliders.length ? null : h('p', { class: 'mut' }, 'Keine Regler erkannt.'), sl,
     btn('+ Regler', () => { w.sliders.push({ left: prompt('Linke Beschriftung', 'Leicht') || 'Links', right: prompt('Rechte Beschriftung', 'Üppig') || 'Rechts', value: 50 }); drawS(); }),
     h('h3', { style: 'margin-top:16px' }, 'Aromen-Gruppen · Erwähnungen · Einzelnoten'), gr,
@@ -1055,8 +1112,8 @@ function hostWeinR() {
   const cur = H.cur, ex = cur.extra, res = cur.res;
   const picks = k => Object.values(res).filter(r => (r.groups || []).includes(k)).map(r => r.n);
   mount(hostHeader().el, h('div', { class: 'question' }, '🍷 ' + ex.name),
-    h('div', { class: 'card' }, h('h3', null, 'Geschmacksprofil – rot = Vivino, gelb = eure Tipps'), weinTracks(ex.sliders, res)),
-    h('div', { class: 'card' }, h('h3', null, 'Aromen laut Vivino'),
+    h('div', { class: 'card' }, h('h3', null, `Geschmacksprofil – rot = ${ex.estimated ? 'Schätzung' : 'Vivino'}, gelb = eure Tipps`), ex.estimated ? h('p', { class: 'mut small' }, '⚡ Profil geschätzt' + (ex.source ? ' aus ' + ex.source : '') + ', nicht von Vivino') : null, weinTracks(ex.sliders, res)),
+    h('div', { class: 'card' }, h('h3', null, ex.estimated ? 'Aromen (geschätzt)' : 'Aromen laut Vivino'),
       h('table', { class: 'rank' }, ex.groups.map((g, i) => h('tr', null, h('td', { class: 'n' }, (i + 1) + '.'),
         h('td', null, h('b', null, g.label), h('div', { class: 'mut small' }, g.notes.join(', ')), h('div', { class: 'small' }, picks(g.key).length ? '✓ ' + picks(g.key).join(', ') : '')),
         h('td', { class: 'p' }, fmt(g.mentions)))))),
@@ -1349,8 +1406,8 @@ function pWeinR(hd) {
   const s = P.state, r = myRes();
   mount(hd, h('div', { class: 'question' }, '🍷 ' + s.name),
     h('div', { class: 'banner ok' }, r.sp != null ? `Regler +${r.sp} · Aromen +${r.gp} · Noten +${r.np} = +${r.pts}` : 'Kein Tipp abgegeben'),
-    h('div', { class: 'card' }, h('h3', null, 'Rot = Vivino, blau = du'), weinTracks(s.sliders, s.res || {}, P.uid)),
-    h('div', { class: 'card' }, h('h3', null, 'Aromen laut Vivino'), h('table', { class: 'rank' }, (s.groups || []).map((g, i) => h('tr', null, h('td', { class: 'n' }, (i + 1) + '.'), h('td', null, h('b', null, g.label), h('div', { class: 'mut small' }, g.notes.join(', '))), h('td', { class: 'p' }, fmt(g.mentions)))))));
+    h('div', { class: 'card' }, h('h3', null, `Rot = ${s.estimated ? 'Schätzung' : 'Vivino'}, blau = du`), s.estimated ? h('p', { class: 'mut small' }, '⚡ Profil geschätzt' + (s.source ? ' aus ' + s.source : '')) : null, weinTracks(s.sliders, s.res || {}, P.uid)),
+    h('div', { class: 'card' }, h('h3', null, s.estimated ? 'Aromen (geschätzt)' : 'Aromen laut Vivino'), h('table', { class: 'rank' }, (s.groups || []).map((g, i) => h('tr', null, h('td', { class: 'n' }, (i + 1) + '.'), h('td', null, h('b', null, g.label), h('div', { class: 'mut small' }, g.notes.join(', '))), h('td', { class: 'p' }, fmt(g.mentions)))))));
 }
 
 /* ================= Start ================= */
