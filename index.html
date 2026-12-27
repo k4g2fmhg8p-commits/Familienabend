@@ -611,11 +611,11 @@ function reveal() {
       np = Math.max(0, Math.min(20, np));
       res[u] = { sliders: a.sliders, groups: a.groups, notes: a.notes, sp: Math.round(sp), gp, np, pts: Math.round(sp) + gp + np };
     }
-    Object.assign(extra, { name: it.name, sliders: it.sliders, groups: sorted, trueNotes: [...trueNotes], estimated: !!it.estimated, source: it.source || '' });
+    Object.assign(extra, { name: it.name, sliders: it.sliders, groups: sorted, trueNotes: [...trueNotes], estimated: !!it.estimated, source: it.source || '', noScore: !!cur.noScore });
   }
   for (const [u, r] of Object.entries(res)) {
     cur.pts[u] = (cur.pts[u] || 0) + (r.pts || 0);
-    H.total[u] = (H.total[u] || 0) + (r.pts || 0);
+    if (!cur.noScore) H.total[u] = (H.total[u] || 0) + (r.pts || 0);
     r.n = H.names[u] || '?';
   }
   cur.res = res; cur.extra = extra; cur.phase = 'reveal';
@@ -631,7 +631,7 @@ function roundList() {
   if (H.cur.type === 'wwae') return Object.entries(H.cur.crowns || {}).map(([u, p]) => ({ u, n: H.names[u] || '?', p })).sort((a, b) => b.p - a.p);
   return Object.entries(H.cur.pts).map(([u, p]) => ({ u, n: H.names[u] || '?', p })).sort((a, b) => b.p - a.p);
 }
-function roundLabel() { return H.cur.type === 'wwae' ? '👑 Am häufigsten gewählt (zählt nicht zur Wertung)' : 'Diese Runde'; }
+function roundLabel() { return H.cur.type === 'wwae' ? '👑 Am häufigsten gewählt (zählt nicht zur Wertung)' : H.cur.noScore ? 'Diese Runde (zählt nicht zur Gesamtwertung)' : 'Diese Runde'; }
 function endRound() {
   const cur = H.cur;
   if (cur.phase === 'q') { /* abgebrochen */ }
@@ -927,6 +927,7 @@ function startFoto() {
 function cardWein() {
   return h('div', { class: 'card' }, h('h2', null, '🍷 Wein-Tasting'),
     h('p', { class: 'mut small' }, 'Schnell per Etikett-Foto oder genau per Vivino-Screenshot.'),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: H.wineScored !== false, onchange: e => { H.wineScored = e.target.checked; hsave(); } }), 'Wein-Tasting zählt zur Gesamtwertung'),
     btn('Wein hinzufügen', wineDialog, 'primary'),
     H.wines.map((w, i) => h('div', { class: 'prow' },
       h('div', { class: 'grow' }, h('b', null, w.name), h('div', { class: 'mut small' }, `${w.estimated ? '⚡ geschätzt' : '🎯 Vivino'} · ${w.color} · ${w.sliders.length} Regler · ${w.groups.length} Aromen-Gruppen${w.played ? ' · gespielt' : ''}`)),
@@ -1011,7 +1012,7 @@ function startWein(w) {
   const trueN = [...new Set(sorted.flatMap(g => g.notes))].slice(0, 8);
   const noteOpts = shuffle([...new Set(trueN.concat(w.distractors.slice(0, 6)))]);
   w.played = true;
-  startRound('wein', [w], 'Wein: ' + w.name, { noteOpts });
+  startRound('wein', [w], 'Wein: ' + w.name, { noteOpts, noScore: H.wineScored === false });
 }
 
 /* Quiz – Host */
@@ -1111,7 +1112,7 @@ function weinTracks(sliders, res, meUid) {
 function hostWeinR() {
   const cur = H.cur, ex = cur.extra, res = cur.res;
   const picks = k => Object.values(res).filter(r => (r.groups || []).includes(k)).map(r => r.n);
-  mount(hostHeader().el, h('div', { class: 'question' }, '🍷 ' + ex.name),
+  mount(hostHeader().el, h('div', { class: 'question' }, '🍷 ' + ex.name), ex.noScore ? h('p', { class: 'mut' }, 'Nur zum Spaß – zählt nicht zur Gesamtwertung') : null,
     h('div', { class: 'card' }, h('h3', null, `Geschmacksprofil – rot = ${ex.estimated ? 'Schätzung' : 'Vivino'}, gelb = eure Tipps`), ex.estimated ? h('p', { class: 'mut small' }, '⚡ Profil geschätzt' + (ex.source ? ' aus ' + ex.source : '') + ', nicht von Vivino') : null, weinTracks(ex.sliders, res)),
     h('div', { class: 'card' }, h('h3', null, ex.estimated ? 'Aromen (geschätzt)' : 'Aromen laut Vivino'),
       h('table', { class: 'rank' }, ex.groups.map((g, i) => h('tr', null, h('td', { class: 'n' }, (i + 1) + '.'),
@@ -1405,7 +1406,7 @@ function pWeinQ(hd) {
 function pWeinR(hd) {
   const s = P.state, r = myRes();
   mount(hd, h('div', { class: 'question' }, '🍷 ' + s.name),
-    h('div', { class: 'banner ok' }, r.sp != null ? `Regler +${r.sp} · Aromen +${r.gp} · Noten +${r.np} = +${r.pts}` : 'Kein Tipp abgegeben'),
+    h('div', { class: 'banner ok' }, r.sp != null ? `Regler +${r.sp} · Aromen +${r.gp} · Noten +${r.np} = +${r.pts}` : 'Kein Tipp abgegeben', s.noScore ? ' (zählt nicht zur Gesamtwertung)' : ''),
     h('div', { class: 'card' }, h('h3', null, `Rot = ${s.estimated ? 'Schätzung' : 'Vivino'}, blau = du`), s.estimated ? h('p', { class: 'mut small' }, '⚡ Profil geschätzt' + (s.source ? ' aus ' + s.source : '')) : null, weinTracks(s.sliders, s.res || {}, P.uid)),
     h('div', { class: 'card' }, h('h3', null, s.estimated ? 'Aromen (geschätzt)' : 'Aromen laut Vivino'), h('table', { class: 'rank' }, (s.groups || []).map((g, i) => h('tr', null, h('td', { class: 'n' }, (i + 1) + '.'), h('td', null, h('b', null, g.label), h('div', { class: 'mut small' }, g.notes.join(', '))), h('td', { class: 'p' }, fmt(g.mentions)))))));
 }
